@@ -205,3 +205,220 @@
 (define-read-only (get-game-history (player principal))
   (get current-game-id (default-to { current-game-id: none } (map-get? player-games { player: player })))
 )
+
+
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-PLAYER-NOT-FOUND (err u101))
+(define-constant ERR-INVALID-SCORE (err u102))
+
+(define-data-var contract-owner principal tx-sender)
+
+(define-map player-stats principal {
+  games-played: uint,
+  games-won: uint,
+  total-guesses: uint,
+  best-score: uint,
+  current-streak: uint,
+  max-streak: uint,
+  total-score: uint,
+  last-played: uint
+})
+
+(define-map achievements principal (list 20 (string-ascii 50)))
+
+(define-map leaderboard-by-wins uint {
+  player: principal,
+  wins: uint,
+  score: uint
+})
+
+(define-map leaderboard-by-streak uint {
+  player: principal,
+  streak: uint,
+  score: uint
+})
+
+(define-data-var total-players uint u0)
+(define-data-var leaderboard-size uint u100)
+
+(define-public (update-player-stats (player principal) (won bool) (guesses uint))
+  (begin
+    (let (
+      (current-stats (default-to 
+        {games-played: u0, games-won: u0, total-guesses: u0, best-score: u6, current-streak: u0, max-streak: u0, total-score: u0, last-played: u0}
+        (map-get? player-stats player)))
+      (new-games-played (+ (get games-played current-stats) u1))
+      (new-games-won (if won (+ (get games-won current-stats) u1) (get games-won current-stats)))
+      (new-total-guesses (+ (get total-guesses current-stats) guesses))
+      (new-current-streak (if won (+ (get current-streak current-stats) u1) u0))
+      (new-max-streak (if (> new-current-streak (get max-streak current-stats)) new-current-streak (get max-streak current-stats)))
+      (new-best-score (if (and won (< guesses (get best-score current-stats))) guesses (get best-score current-stats)))
+      (score-for-game (if won (- u7 guesses) u0))
+      (new-total-score (+ (get total-score current-stats) score-for-game))
+    )
+      (if (is-eq (get games-played current-stats) u0)
+        (var-set total-players (+ (var-get total-players) u1))
+        true)
+      
+      (map-set player-stats player {
+        games-played: new-games-played,
+        games-won: new-games-won,
+        total-guesses: new-total-guesses,
+        best-score: new-best-score,
+        current-streak: new-current-streak,
+        max-streak: new-max-streak,
+        total-score: new-total-score,
+        last-played: stacks-block-height
+      })
+      
+      (unwrap! (update-leaderboards player new-games-won new-current-streak new-total-score) (err u1))
+      (unwrap! (check-and-award-achievements player) (err u1))
+      (ok true)
+    )
+  )
+)
+
+(define-private (update-leaderboards (player principal) (wins uint) (streak uint) (score uint))
+  (begin
+    (update-wins-leaderboard player wins score)
+    (update-streak-leaderboard player streak score)
+    (ok true)
+  )
+)
+
+(define-private (update-wins-leaderboard (player principal) (wins uint) (score uint))
+  (let ((rank (get current-rank (get-wins-rank wins))))
+    (if (< rank (var-get leaderboard-size))
+      (map-set leaderboard-by-wins rank {player: player, wins: wins, score: score})
+      false)
+  )
+)
+
+(define-private (update-streak-leaderboard (player principal) (streak uint) (score uint))
+  (let ((rank (get current-rank (get-streak-rank streak))))
+    (if (< rank (var-get leaderboard-size))
+      (map-set leaderboard-by-streak rank {player: player, streak: streak, score: score})
+      false)
+  )
+)
+
+(define-private (get-wins-rank (wins uint))
+  (fold check-wins-rank (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) {target-wins: wins, current-rank: u0})
+)
+
+(define-private (get-streak-rank (streak uint))
+  (fold check-streak-rank (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) {target-streak: streak, current-rank: u0})
+)
+
+(define-private (check-wins-rank (rank uint) (data {target-wins: uint, current-rank: uint}))
+  (let ((entry (map-get? leaderboard-by-wins rank)))
+    (if (is-none entry)
+      {target-wins: (get target-wins data), current-rank: rank}
+      (if (> (get target-wins data) (get wins (unwrap-panic entry)))
+        {target-wins: (get target-wins data), current-rank: rank}
+        data)
+    )
+  )
+)
+
+(define-private (check-streak-rank (rank uint) (data {target-streak: uint, current-rank: uint}))
+  (let ((entry (map-get? leaderboard-by-streak rank)))
+    (if (is-none entry)
+      {target-streak: (get target-streak data), current-rank: rank}
+      (if (> (get target-streak data) (get streak (unwrap-panic entry)))
+        {target-streak: (get target-streak data), current-rank: rank}
+        data)
+    )
+  )
+)
+
+(define-private (check-and-award-achievements (player principal))
+  (let (
+    (stats (unwrap! (map-get? player-stats player) ERR-PLAYER-NOT-FOUND))
+    (current-achievements (default-to (list) (map-get? achievements player)))
+  )
+    (let (
+      (new-achievements (fold check-achievement 
+        (list 
+          {condition: (>= (get games-won stats) u1), achievement: "First Win"}
+          {condition: (>= (get games-won stats) u10), achievement: "Veteran Player"}
+          {condition: (>= (get games-won stats) u50), achievement: "Word Master"}
+          {condition: (>= (get current-streak stats) u5), achievement: "Hot Streak"}
+          {condition: (>= (get current-streak stats) u10), achievement: "Unstoppable"}
+          {condition: (is-eq (get best-score stats) u1), achievement: "One Shot Wonder"}
+          {condition: (>= (get games-played stats) u100), achievement: "Dedicated Player"}
+        )
+        {player: player, achievements: current-achievements}
+      ))
+    )
+      (map-set achievements player (get achievements new-achievements))
+      (ok true)
+    )
+  )
+)
+
+(define-private (check-achievement (achievement-data {condition: bool, achievement: (string-ascii 50)}) 
+                                  (acc {player: principal, achievements: (list 20 (string-ascii 50))}))
+  (if (and (get condition achievement-data) 
+           (is-none (index-of (get achievements acc) (get achievement achievement-data))))
+    {
+      player: (get player acc),
+      achievements: (unwrap-panic (as-max-len? (append (get achievements acc) (get achievement achievement-data)) u20))
+    }
+    acc
+  )
+)
+
+(define-read-only (get-player-stats (player principal))
+  (map-get? player-stats player)
+)
+
+(define-read-only (get-player-achievements (player principal))
+  (map-get? achievements player)
+)
+
+(define-read-only (get-leaderboard-wins (limit uint))
+  (map get-wins-entry (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9))
+)
+
+(define-read-only (get-leaderboard-streaks (limit uint))
+  (map get-streak-entry (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9))
+)
+
+(define-private (get-wins-entry (rank uint))
+  (map-get? leaderboard-by-wins rank)
+)
+
+(define-private (get-streak-entry (rank uint))
+  (map-get? leaderboard-by-streak rank)
+)
+
+(define-read-only (get-total-players)
+  (var-get total-players)
+)
+
+(define-read-only (get-player-rank-by-wins (player principal))
+  (let ((stats (map-get? player-stats player)))
+    (if (is-some stats)
+      (some (get-wins-rank (get games-won (unwrap-panic stats))))
+      none
+    )
+  )
+)
+
+(define-read-only (get-player-rank-by-streak (player principal))
+  (let ((stats (map-get? player-stats player)))
+    (if (is-some stats)
+      (some (get-streak-rank (get max-streak (unwrap-panic stats))))
+      none
+    )
+  )
+)
+
+(define-public (set-contract-owner (new-owner principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set contract-owner new-owner)
+    (ok true)
+  )
+)
