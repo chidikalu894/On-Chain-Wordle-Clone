@@ -6,6 +6,9 @@
 (define-constant ERR_INVALID_GUESS (err u104))
 (define-constant ERR_MAX_ATTEMPTS_REACHED (err u105))
 (define-constant ERR_INVALID_WORD_LENGTH (err u106))
+(define-constant ERR_DAILY_CHALLENGE_NOT_SET (err u107))
+(define-constant ERR_DAILY_CHALLENGE_ALREADY_PLAYED (err u108))
+(define-constant ERR_DAILY_CHALLENGE_EXPIRED (err u109))
 
 (define-constant MAX_ATTEMPTS u6)
 (define-constant WORD_LENGTH u5)
@@ -241,6 +244,38 @@
 (define-data-var total-players uint u0)
 (define-data-var leaderboard-size uint u100)
 
+(define-data-var current-daily-challenge uint u0)
+(define-data-var daily-challenge-word (string-ascii 5) "")
+(define-data-var daily-challenge-date uint u0)
+
+(define-map daily-challenge-attempts
+  { player: principal, challenge-id: uint }
+  {
+    guesses: (list 6 (string-ascii 5)),
+    results: (list 6 (string-ascii 5)),
+    attempts: uint,
+    is-won: bool,
+    score: uint,
+    completed-at: uint
+  }
+)
+
+(define-map daily-player-stats principal {
+  daily-games-played: uint,
+  daily-games-won: uint,
+  daily-current-streak: uint,
+  daily-max-streak: uint,
+  daily-total-score: uint,
+  last-daily-played: uint
+})
+
+(define-map daily-leaderboard uint {
+  player: principal,
+  score: uint,
+  attempts: uint,
+  completed-at: uint
+})
+
 (define-public (update-player-stats (player principal) (won bool) (guesses uint))
   (begin
     (let (
@@ -420,5 +455,209 @@
     (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
     (var-set contract-owner new-owner)
     (ok true)
+  )
+)
+
+(define-public (set-daily-challenge (word (string-ascii 5)))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-valid-word word) ERR_INVALID_WORD_LENGTH)
+    (let ((new-challenge-id (+ (var-get current-daily-challenge) u1)))
+      (var-set current-daily-challenge new-challenge-id)
+      (var-set daily-challenge-word word)
+      (var-set daily-challenge-date stacks-block-height)
+      (ok new-challenge-id)
+    )
+  )
+)
+
+(define-public (attempt-daily-challenge (guess (string-ascii 5)))
+  (let (
+    (player tx-sender)
+    (challenge-id (var-get current-daily-challenge))
+    (target-word (var-get daily-challenge-word))
+    (existing-attempt (map-get? daily-challenge-attempts { player: player, challenge-id: challenge-id }))
+  )
+    (asserts! (> challenge-id u0) ERR_DAILY_CHALLENGE_NOT_SET)
+    (asserts! (> (len target-word) u0) ERR_DAILY_CHALLENGE_NOT_SET)
+    (asserts! (is-none existing-attempt) ERR_DAILY_CHALLENGE_ALREADY_PLAYED)
+    (asserts! (is-valid-word guess) ERR_INVALID_WORD_LENGTH)
+    (let (
+      (result (evaluate-guess guess target-word))
+      (is-correct (is-winning-result result))
+      (score (if is-correct (- u7 u1) u0))
+    )
+      (map-set daily-challenge-attempts
+        { player: player, challenge-id: challenge-id }
+        {
+          guesses: (list guess),
+          results: (list result),
+          attempts: u1,
+          is-won: is-correct,
+          score: score,
+          completed-at: stacks-block-height
+        }
+      )
+      (unwrap! (update-daily-player-stats player is-correct score) (err u1))
+      (unwrap! (update-daily-leaderboard player score u1) (err u1))
+      (ok {
+        guess: guess,
+        result: result,
+        is-correct: is-correct,
+        score: score
+      })
+    )
+  )
+)
+
+(define-public (continue-daily-challenge (guess (string-ascii 5)))
+  (let (
+    (player tx-sender)
+    (challenge-id (var-get current-daily-challenge))
+    (target-word (var-get daily-challenge-word))
+    (current-attempt (unwrap! (map-get? daily-challenge-attempts { player: player, challenge-id: challenge-id }) ERR_GAME_NOT_FOUND))
+    (current-guesses (get guesses current-attempt))
+    (current-results (get results current-attempt))
+    (current-attempts (get attempts current-attempt))
+  )
+    (asserts! (> challenge-id u0) ERR_DAILY_CHALLENGE_NOT_SET)
+    (asserts! (< current-attempts MAX_ATTEMPTS) ERR_MAX_ATTEMPTS_REACHED)
+    (asserts! (not (get is-won current-attempt)) ERR_GAME_FINISHED)
+    (asserts! (is-valid-word guess) ERR_INVALID_WORD_LENGTH)
+    (let (
+      (result (evaluate-guess guess target-word))
+      (is-correct (is-winning-result result))
+      (new-attempts (+ current-attempts u1))
+      (is-game-finished (or is-correct (>= new-attempts MAX_ATTEMPTS)))
+      (score (if is-correct (- u7 new-attempts) u0))
+    )
+      (map-set daily-challenge-attempts
+        { player: player, challenge-id: challenge-id }
+        (merge current-attempt {
+          guesses: (unwrap-panic (as-max-len? (append current-guesses guess) u6)),
+          results: (unwrap-panic (as-max-len? (append current-results result) u6)),
+          attempts: new-attempts,
+          is-won: is-correct,
+          score: score
+        })
+      )
+      (if is-game-finished
+        (begin
+          (unwrap! (update-daily-player-stats player is-correct score) (err u1))
+          (unwrap! (update-daily-leaderboard player score new-attempts) (err u1))
+          true
+        )
+        true
+      )
+      (ok {
+        guess: guess,
+        result: result,
+        is-correct: is-correct,
+        attempts: new-attempts,
+        is-finished: is-game-finished,
+        score: score
+      })
+    )
+  )
+)
+
+(define-private (update-daily-player-stats (player principal) (won bool) (score uint))
+  (let (
+    (current-stats (default-to 
+      {daily-games-played: u0, daily-games-won: u0, daily-current-streak: u0, daily-max-streak: u0, daily-total-score: u0, last-daily-played: u0}
+      (map-get? daily-player-stats player)))
+    (new-games-played (+ (get daily-games-played current-stats) u1))
+    (new-games-won (if won (+ (get daily-games-won current-stats) u1) (get daily-games-won current-stats)))
+    (new-current-streak (if won (+ (get daily-current-streak current-stats) u1) u0))
+    (new-max-streak (if (> new-current-streak (get daily-max-streak current-stats)) new-current-streak (get daily-max-streak current-stats)))
+    (new-total-score (+ (get daily-total-score current-stats) score))
+  )
+    (map-set daily-player-stats player {
+      daily-games-played: new-games-played,
+      daily-games-won: new-games-won,
+      daily-current-streak: new-current-streak,
+      daily-max-streak: new-max-streak,
+      daily-total-score: new-total-score,
+      last-daily-played: stacks-block-height
+    })
+    (ok true)
+  )
+)
+
+(define-private (update-daily-leaderboard (player principal) (score uint) (attempts uint))
+  (let ((rank (get current-rank (get-daily-rank score attempts))))
+    (if (< rank (var-get leaderboard-size))
+      (map-set daily-leaderboard rank {
+        player: player,
+        score: score,
+        attempts: attempts,
+        completed-at: stacks-block-height
+      })
+      false
+    )
+    (ok true)
+  )
+)
+
+(define-private (get-daily-rank (score uint) (attempts uint))
+  (fold check-daily-rank (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) {target-score: score, target-attempts: attempts, current-rank: u0})
+)
+
+(define-private (check-daily-rank (rank uint) (data {target-score: uint, target-attempts: uint, current-rank: uint}))
+  (let ((entry (map-get? daily-leaderboard rank)))
+    (if (is-none entry)
+      {target-score: (get target-score data), target-attempts: (get target-attempts data), current-rank: rank}
+      (let ((entry-score (get score (unwrap-panic entry)))
+            (entry-attempts (get attempts (unwrap-panic entry))))
+        (if (or (> (get target-score data) entry-score)
+                (and (is-eq (get target-score data) entry-score) (< (get target-attempts data) entry-attempts)))
+          {target-score: (get target-score data), target-attempts: (get target-attempts data), current-rank: rank}
+          data)
+      )
+    )
+  )
+)
+
+(define-read-only (get-current-daily-challenge)
+  (ok {
+    challenge-id: (var-get current-daily-challenge),
+    word-length: WORD_LENGTH,
+    max-attempts: MAX_ATTEMPTS,
+    date: (var-get daily-challenge-date)
+  })
+)
+
+(define-read-only (get-daily-challenge-attempt (player principal) (challenge-id uint))
+  (map-get? daily-challenge-attempts { player: player, challenge-id: challenge-id })
+)
+
+(define-read-only (get-daily-player-stats (player principal))
+  (map-get? daily-player-stats player)
+)
+
+(define-read-only (get-daily-leaderboard (limit uint))
+  (map get-daily-entry (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9))
+)
+
+(define-private (get-daily-entry (rank uint))
+  (map-get? daily-leaderboard rank)
+)
+
+(define-read-only (get-daily-challenge-stats (challenge-id uint))
+  (let ((total-attempts (fold count-daily-attempts (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) {challenge-id: challenge-id, count: u0})))
+    (ok {
+      challenge-id: challenge-id,
+      total-participants: (get count total-attempts),
+      completion-rate: (if (> (get count total-attempts) u0) (/ (* (get count total-attempts) u100) (get count total-attempts)) u0)
+    })
+  )
+)
+
+(define-private (count-daily-attempts (rank uint) (data {challenge-id: uint, count: uint}))
+  (let ((entry (map-get? daily-leaderboard rank)))
+    (if (is-some entry)
+      {challenge-id: (get challenge-id data), count: (+ (get count data) u1)}
+      data
+    )
   )
 )
