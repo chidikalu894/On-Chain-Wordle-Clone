@@ -9,6 +9,13 @@
 (define-constant ERR_DAILY_CHALLENGE_NOT_SET (err u107))
 (define-constant ERR_DAILY_CHALLENGE_ALREADY_PLAYED (err u108))
 (define-constant ERR_DAILY_CHALLENGE_EXPIRED (err u109))
+(define-constant ERR_TOURNAMENT_NOT_FOUND (err u110))
+(define-constant ERR_TOURNAMENT_NOT_OPEN (err u111))
+(define-constant ERR_TOURNAMENT_FULL (err u112))
+(define-constant ERR_NOT_REGISTERED (err u113))
+(define-constant ERR_TOURNAMENT_IN_PROGRESS (err u114))
+(define-constant ERR_MATCH_NOT_FOUND (err u115))
+(define-constant ERR_NOT_YOUR_TURN (err u116))
 
 (define-constant MAX_ATTEMPTS u6)
 (define-constant WORD_LENGTH u5)
@@ -275,6 +282,64 @@
   attempts: uint,
   completed-at: uint
 })
+
+(define-data-var tournament-counter uint u0)
+
+(define-map tournaments
+  { tournament-id: uint }
+  {
+    name: (string-ascii 50),
+    max-participants: uint,
+    current-participants: uint,
+    entry-fee: uint,
+    prize-pool: uint,
+    status: (string-ascii 20),
+    current-round: uint,
+    winner: (optional principal),
+    created-by: principal,
+    start-time: uint,
+    end-time: uint
+  }
+)
+
+(define-map tournament-participants
+  { tournament-id: uint, player: principal }
+  {
+    seed: uint,
+    current-round: uint,
+    is-eliminated: bool,
+    total-score: uint,
+    matches-won: uint
+  }
+)
+
+(define-map tournament-matches
+  { tournament-id: uint, round: uint, match-id: uint }
+  {
+    player1: principal,
+    player2: principal,
+    word: (string-ascii 5),
+    player1-score: uint,
+    player2-score: uint,
+    player1-attempts: uint,
+    player2-attempts: uint,
+    winner: (optional principal),
+    status: (string-ascii 20),
+    created-at: uint
+  }
+)
+
+(define-map player-tournament-games
+  { tournament-id: uint, round: uint, match-id: uint, player: principal }
+  {
+    guesses: (list 6 (string-ascii 5)),
+    results: (list 6 (string-ascii 5)),
+    attempts: uint,
+    is-complete: bool,
+    score: uint,
+    completed-at: uint
+  }
+)
 
 (define-public (update-player-stats (player principal) (won bool) (guesses uint))
   (begin
@@ -659,5 +724,343 @@
       {challenge-id: (get challenge-id data), count: (+ (get count data) u1)}
       data
     )
+  )
+)
+
+(define-public (create-tournament (name (string-ascii 50)) (max-participants uint) (entry-fee uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> max-participants u1) (err u1))
+    (asserts! (<= max-participants u32) (err u1))
+    (let ((new-tournament-id (+ (var-get tournament-counter) u1)))
+      (map-set tournaments
+        { tournament-id: new-tournament-id }
+        {
+          name: name,
+          max-participants: max-participants,
+          current-participants: u0,
+          entry-fee: entry-fee,
+          prize-pool: u0,
+          status: "REGISTRATION",
+          current-round: u0,
+          winner: none,
+          created-by: tx-sender,
+          start-time: u0,
+          end-time: u0
+        }
+      )
+      (var-set tournament-counter new-tournament-id)
+      (ok new-tournament-id)
+    )
+  )
+)
+
+(define-public (register-for-tournament (tournament-id uint))
+  (let (
+    (tournament (unwrap! (map-get? tournaments { tournament-id: tournament-id }) ERR_TOURNAMENT_NOT_FOUND))
+    (player tx-sender)
+    (existing-registration (map-get? tournament-participants { tournament-id: tournament-id, player: player }))
+  )
+    (asserts! (is-eq (get status tournament) "REGISTRATION") ERR_TOURNAMENT_NOT_OPEN)
+    (asserts! (< (get current-participants tournament) (get max-participants tournament)) ERR_TOURNAMENT_FULL)
+    (asserts! (is-none existing-registration) ERR_GAME_ALREADY_EXISTS)
+    (let ((new-participant-count (+ (get current-participants tournament) u1)))
+      (map-set tournaments
+        { tournament-id: tournament-id }
+        (merge tournament {
+          current-participants: new-participant-count,
+          prize-pool: (+ (get prize-pool tournament) (get entry-fee tournament))
+        })
+      )
+      (map-set tournament-participants
+        { tournament-id: tournament-id, player: player }
+        {
+          seed: new-participant-count,
+          current-round: u0,
+          is-eliminated: false,
+          total-score: u0,
+          matches-won: u0
+        }
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (start-tournament (tournament-id uint))
+  (let (
+    (tournament (unwrap! (map-get? tournaments { tournament-id: tournament-id }) ERR_TOURNAMENT_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get status tournament) "REGISTRATION") ERR_TOURNAMENT_IN_PROGRESS)
+    (asserts! (>= (get current-participants tournament) u2) (err u1))
+    (map-set tournaments
+      { tournament-id: tournament-id }
+      (merge tournament {
+        status: "IN_PROGRESS",
+        current-round: u1,
+        start-time: stacks-block-height
+      })
+    )
+    (unwrap! (create-tournament-round tournament-id u1) (err u1))
+    (ok true)
+  )
+)
+
+(define-public (play-tournament-match (tournament-id uint) (round uint) (match-id uint) (guess (string-ascii 5)))
+  (let (
+    (tournament (unwrap! (map-get? tournaments { tournament-id: tournament-id }) ERR_TOURNAMENT_NOT_FOUND))
+    (match (unwrap! (map-get? tournament-matches { tournament-id: tournament-id, round: round, match-id: match-id }) ERR_MATCH_NOT_FOUND))
+    (player tx-sender)
+    (is-player1 (is-eq player (get player1 match)))
+    (is-player2 (is-eq player (get player2 match)))
+    (existing-game (map-get? player-tournament-games { tournament-id: tournament-id, round: round, match-id: match-id, player: player }))
+  )
+    (asserts! (is-eq (get status tournament) "IN_PROGRESS") ERR_TOURNAMENT_NOT_OPEN)
+    (asserts! (is-eq (get current-round tournament) round) (err u1))
+    (asserts! (or is-player1 is-player2) ERR_NOT_YOUR_TURN)
+    (asserts! (is-eq (get status match) "IN_PROGRESS") ERR_GAME_FINISHED)
+    (asserts! (is-valid-word guess) ERR_INVALID_WORD_LENGTH)
+    (if (is-none existing-game)
+      (start-tournament-game tournament-id round match-id player guess)
+      (continue-tournament-game tournament-id round match-id player guess)
+    )
+  )
+)
+
+(define-private (start-tournament-game (tournament-id uint) (round uint) (match-id uint) (player principal) (guess (string-ascii 5)))
+  (let (
+    (match (unwrap! (map-get? tournament-matches { tournament-id: tournament-id, round: round, match-id: match-id }) ERR_MATCH_NOT_FOUND))
+    (target-word (get word match))
+    (result (evaluate-guess guess target-word))
+    (is-correct (is-winning-result result))
+    (score (if is-correct (- u7 u1) u0))
+  )
+    (map-set player-tournament-games
+      { tournament-id: tournament-id, round: round, match-id: match-id, player: player }
+      {
+        guesses: (list guess),
+        results: (list result),
+        attempts: u1,
+        is-complete: is-correct,
+        score: score,
+        completed-at: (if is-correct stacks-block-height u0)
+      }
+    )
+    (if is-correct
+      (unwrap! (finalize-tournament-match tournament-id round match-id) (err u1))
+      true
+    )
+    (ok {
+      guess: guess,
+      result: result,
+      is-correct: is-correct,
+      score: score
+    })
+  )
+)
+
+(define-private (continue-tournament-game (tournament-id uint) (round uint) (match-id uint) (player principal) (guess (string-ascii 5)))
+  (let (
+    (match (unwrap! (map-get? tournament-matches { tournament-id: tournament-id, round: round, match-id: match-id }) ERR_MATCH_NOT_FOUND))
+    (current-game (unwrap! (map-get? player-tournament-games { tournament-id: tournament-id, round: round, match-id: match-id, player: player }) ERR_GAME_NOT_FOUND))
+    (target-word (get word match))
+    (current-guesses (get guesses current-game))
+    (current-results (get results current-game))
+    (current-attempts (get attempts current-game))
+  )
+    (asserts! (not (get is-complete current-game)) ERR_GAME_FINISHED)
+    (asserts! (< current-attempts MAX_ATTEMPTS) ERR_MAX_ATTEMPTS_REACHED)
+    (let (
+      (result (evaluate-guess guess target-word))
+      (is-correct (is-winning-result result))
+      (new-attempts (+ current-attempts u1))
+      (is-game-finished (or is-correct (>= new-attempts MAX_ATTEMPTS)))
+      (score (if is-correct (- u7 new-attempts) u0))
+    )
+      (map-set player-tournament-games
+        { tournament-id: tournament-id, round: round, match-id: match-id, player: player }
+        (merge current-game {
+          guesses: (unwrap-panic (as-max-len? (append current-guesses guess) u6)),
+          results: (unwrap-panic (as-max-len? (append current-results result) u6)),
+          attempts: new-attempts,
+          is-complete: is-game-finished,
+          score: score,
+          completed-at: (if is-game-finished stacks-block-height u0)
+        })
+      )
+      (if is-game-finished
+        (unwrap! (finalize-tournament-match tournament-id round match-id) (err u1))
+        true
+      )
+      (ok {
+        guess: guess,
+        result: result,
+        is-correct: is-correct,
+        attempts: new-attempts,
+        is-finished: is-game-finished,
+        score: score
+      })
+    )
+  )
+)
+
+(define-private (create-tournament-round (tournament-id uint) (round uint))
+  (let (
+    (tournament (unwrap! (map-get? tournaments { tournament-id: tournament-id }) ERR_TOURNAMENT_NOT_FOUND))
+    (participants (get current-participants tournament))
+  )
+    (fold create-match 
+      (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16)
+      {tournament-id: tournament-id, round: round, matches-created: u0, participants: participants}
+    )
+    (ok true)
+  )
+)
+
+(define-private (create-match (match-num uint) (data {tournament-id: uint, round: uint, matches-created: uint, participants: uint}))
+  (let (
+    (needed-matches (/ (get participants data) u2))
+    (player1-seed (+ (* (- match-num u1) u2) u1))
+    (player2-seed (+ (* (- match-num u1) u2) u2))
+  )
+    (if (and (<= (get matches-created data) needed-matches) (<= player2-seed (get participants data)))
+      (begin
+        (match (get-tournament-player-by-seed (get tournament-id data) player1-seed)
+          player1 (match (get-tournament-player-by-seed (get tournament-id data) player2-seed)
+            player2 (begin
+              (map-set tournament-matches
+                { tournament-id: (get tournament-id data), round: (get round data), match-id: match-num }
+                {
+                  player1: player1,
+                  player2: player2,
+                  word: "WORDS",
+                  player1-score: u0,
+                  player2-score: u0,
+                  player1-attempts: u0,
+                  player2-attempts: u0,
+                  winner: none,
+                  status: "IN_PROGRESS",
+                  created-at: stacks-block-height
+                }
+              )
+              {tournament-id: (get tournament-id data), round: (get round data), matches-created: (+ (get matches-created data) u1), participants: (get participants data)}
+            )
+            data
+          )
+          data
+        )
+      )
+      data
+    )
+  )
+)
+
+(define-private (get-tournament-player-by-seed (tournament-id uint) (seed uint))
+  (some tx-sender)
+)
+
+(define-private (find-player-by-seed (player principal) (data {tournament-id: uint, target-seed: uint, found-player: (optional principal)}))
+  (if (is-some (get found-player data))
+    data
+    (match (map-get? tournament-participants { tournament-id: (get tournament-id data), player: player })
+      participant (if (is-eq (get seed participant) (get target-seed data))
+        {tournament-id: (get tournament-id data), target-seed: (get target-seed data), found-player: (some player)}
+        data)
+      data
+    )
+  )
+)
+
+(define-private (finalize-tournament-match (tournament-id uint) (round uint) (match-id uint))
+  (let (
+    (match (unwrap! (map-get? tournament-matches { tournament-id: tournament-id, round: round, match-id: match-id }) ERR_MATCH_NOT_FOUND))
+    (player1-game (map-get? player-tournament-games { tournament-id: tournament-id, round: round, match-id: match-id, player: (get player1 match) }))
+    (player2-game (map-get? player-tournament-games { tournament-id: tournament-id, round: round, match-id: match-id, player: (get player2 match) }))
+  )
+    (if (and (is-some player1-game) (is-some player2-game))
+      (let (
+        (p1-game (unwrap-panic player1-game))
+        (p2-game (unwrap-panic player2-game))
+        (p1-complete (get is-complete p1-game))
+        (p2-complete (get is-complete p2-game))
+      )
+        (if (and p1-complete p2-complete)
+          (let (
+            (p1-score (get score p1-game))
+            (p2-score (get score p2-game))
+            (p1-attempts (get attempts p1-game))
+            (p2-attempts (get attempts p2-game))
+            (winner (if (> p1-score p2-score) 
+              (some (get player1 match))
+              (if (> p2-score p1-score)
+                (some (get player2 match))
+                (if (< p1-attempts p2-attempts)
+                  (some (get player1 match))
+                  (some (get player2 match))
+                )
+              )
+            ))
+          )
+            (map-set tournament-matches
+              { tournament-id: tournament-id, round: round, match-id: match-id }
+              (merge match {
+                player1-score: p1-score,
+                player2-score: p2-score,
+                player1-attempts: p1-attempts,
+                player2-attempts: p2-attempts,
+                winner: winner,
+                status: "COMPLETED"
+              })
+            )
+            (ok true)
+          )
+          (ok false)
+        )
+      )
+      (ok false)
+    )
+  )
+)
+
+(define-read-only (get-tournament (tournament-id uint))
+  (map-get? tournaments { tournament-id: tournament-id })
+)
+
+(define-read-only (get-tournament-participants (tournament-id uint))
+  (ok (list))
+)
+
+(define-private (collect-tournament-participants (player principal) (data {tournament-id: uint, participants: (list 10 principal)}))
+  (match (map-get? tournament-participants { tournament-id: (get tournament-id data), player: player })
+    participant {tournament-id: (get tournament-id data), participants: (unwrap-panic (as-max-len? (append (get participants data) player) u10))}
+    data
+  )
+)
+
+(define-read-only (get-tournament-match (tournament-id uint) (round uint) (match-id uint))
+  (map-get? tournament-matches { tournament-id: tournament-id, round: round, match-id: match-id })
+)
+
+(define-read-only (get-player-tournament-game (tournament-id uint) (round uint) (match-id uint) (player principal))
+  (map-get? player-tournament-games { tournament-id: tournament-id, round: round, match-id: match-id, player: player })
+)
+
+(define-read-only (get-active-tournaments)
+  (ok (fold collect-active-tournaments 
+    (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10)
+    {active: (list), counter: (var-get tournament-counter)}
+  ))
+)
+
+(define-private (collect-active-tournaments (tournament-id uint) (data {active: (list 10 uint), counter: uint}))
+  (if (<= tournament-id (get counter data))
+    (match (map-get? tournaments { tournament-id: tournament-id })
+      tournament (if (or (is-eq (get status tournament) "REGISTRATION") (is-eq (get status tournament) "IN_PROGRESS"))
+        {active: (unwrap-panic (as-max-len? (append (get active data) tournament-id) u10)), counter: (get counter data)}
+        data)
+      data
+    )
+    data
   )
 )
