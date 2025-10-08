@@ -16,6 +16,9 @@
 (define-constant ERR_TOURNAMENT_IN_PROGRESS (err u114))
 (define-constant ERR_MATCH_NOT_FOUND (err u115))
 (define-constant ERR_NOT_YOUR_TURN (err u116))
+(define-constant ERR_INSUFFICIENT_POWERUPS (err u117))
+(define-constant ERR_POWERUP_ALREADY_USED (err u118))
+(define-constant ERR_INVALID_POWERUP_TYPE (err u119))
 
 (define-constant MAX_ATTEMPTS u6)
 (define-constant WORD_LENGTH u5)
@@ -340,6 +343,38 @@
     completed-at: uint
   }
 )
+
+(define-map player-powerups principal {
+  reveal-letter: uint,
+  eliminate-letters: uint,
+  extra-attempt: uint,
+  double-score: uint,
+  total-earned: uint,
+  total-used: uint
+})
+
+(define-map game-powerups-used
+  { game-id: uint }
+  {
+    reveal-used: bool,
+    eliminate-used: bool,
+    extra-used: bool,
+    double-used: bool,
+    revealed-positions: (list 5 uint)
+  }
+)
+
+(define-data-var powerup-prices {
+  reveal-letter: uint,
+  eliminate-letters: uint,
+  extra-attempt: uint,
+  double-score: uint
+} {
+  reveal-letter: u10,
+  eliminate-letters: u15,
+  extra-attempt: u20,
+  double-score: u25
+})
 
 (define-public (update-player-stats (player principal) (won bool) (guesses uint))
   (begin
@@ -1062,5 +1097,216 @@
       data
     )
     data
+  )
+)
+
+(define-public (earn-powerup (powerup-type (string-ascii 20)) (amount uint))
+  (let (
+    (player tx-sender)
+    (current-powerups (default-to 
+      {reveal-letter: u0, eliminate-letters: u0, extra-attempt: u0, double-score: u0, total-earned: u0, total-used: u0}
+      (map-get? player-powerups player)))
+  )
+    (if (is-eq powerup-type "reveal-letter")
+      (map-set player-powerups player
+        (merge current-powerups {
+          reveal-letter: (+ (get reveal-letter current-powerups) amount),
+          total-earned: (+ (get total-earned current-powerups) amount)
+        }))
+      (if (is-eq powerup-type "eliminate-letters")
+        (map-set player-powerups player
+          (merge current-powerups {
+            eliminate-letters: (+ (get eliminate-letters current-powerups) amount),
+            total-earned: (+ (get total-earned current-powerups) amount)
+          }))
+        (if (is-eq powerup-type "extra-attempt")
+          (map-set player-powerups player
+            (merge current-powerups {
+              extra-attempt: (+ (get extra-attempt current-powerups) amount),
+              total-earned: (+ (get total-earned current-powerups) amount)
+            }))
+          (if (is-eq powerup-type "double-score")
+            (map-set player-powerups player
+              (merge current-powerups {
+                double-score: (+ (get double-score current-powerups) amount),
+                total-earned: (+ (get total-earned current-powerups) amount)
+              }))
+            false
+          )
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (use-reveal-letter-powerup (game-id uint) (position uint))
+  (let (
+    (player tx-sender)
+    (game (unwrap! (map-get? games { game-id: game-id }) ERR_GAME_NOT_FOUND))
+    (powerups (unwrap! (map-get? player-powerups player) ERR_INSUFFICIENT_POWERUPS))
+    (game-powerups (default-to 
+      {reveal-used: false, eliminate-used: false, extra-used: false, double-used: false, revealed-positions: (list)}
+      (map-get? game-powerups-used { game-id: game-id })))
+  )
+    (asserts! (is-eq (get player game) player) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-finished game)) ERR_GAME_FINISHED)
+    (asserts! (> (get reveal-letter powerups) u0) ERR_INSUFFICIENT_POWERUPS)
+    (asserts! (< position WORD_LENGTH) ERR_INVALID_WORD_LENGTH)
+    (let (
+      (target-word (get target-word game))
+      (revealed-char (unwrap-panic (element-at target-word position)))
+    )
+      (map-set player-powerups player
+        (merge powerups {
+          reveal-letter: (- (get reveal-letter powerups) u1),
+          total-used: (+ (get total-used powerups) u1)
+        }))
+      (map-set game-powerups-used
+        { game-id: game-id }
+        (merge game-powerups {
+          revealed-positions: (unwrap-panic (as-max-len? (append (get revealed-positions game-powerups) position) u5))
+        }))
+      (ok {
+        position: position,
+        letter: revealed-char
+      })
+    )
+  )
+)
+
+(define-public (use-eliminate-letters-powerup (game-id uint))
+  (let (
+    (player tx-sender)
+    (game (unwrap! (map-get? games { game-id: game-id }) ERR_GAME_NOT_FOUND))
+    (powerups (unwrap! (map-get? player-powerups player) ERR_INSUFFICIENT_POWERUPS))
+    (game-powerups (default-to 
+      {reveal-used: false, eliminate-used: false, extra-used: false, double-used: false, revealed-positions: (list)}
+      (map-get? game-powerups-used { game-id: game-id })))
+  )
+    (asserts! (is-eq (get player game) player) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-finished game)) ERR_GAME_FINISHED)
+    (asserts! (> (get eliminate-letters powerups) u0) ERR_INSUFFICIENT_POWERUPS)
+    (asserts! (not (get eliminate-used game-powerups)) ERR_POWERUP_ALREADY_USED)
+    (map-set player-powerups player
+      (merge powerups {
+        eliminate-letters: (- (get eliminate-letters powerups) u1),
+        total-used: (+ (get total-used powerups) u1)
+      }))
+    (map-set game-powerups-used
+      { game-id: game-id }
+      (merge game-powerups {
+        eliminate-used: true
+      }))
+    (ok {
+      hint: "Three wrong letters eliminated",
+      letters-eliminated: u3
+    })
+  )
+)
+
+(define-public (use-extra-attempt-powerup (game-id uint))
+  (let (
+    (player tx-sender)
+    (game (unwrap! (map-get? games { game-id: game-id }) ERR_GAME_NOT_FOUND))
+    (powerups (unwrap! (map-get? player-powerups player) ERR_INSUFFICIENT_POWERUPS))
+    (game-powerups (default-to 
+      {reveal-used: false, eliminate-used: false, extra-used: false, double-used: false, revealed-positions: (list)}
+      (map-get? game-powerups-used { game-id: game-id })))
+  )
+    (asserts! (is-eq (get player game) player) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-finished game)) ERR_GAME_FINISHED)
+    (asserts! (> (get extra-attempt powerups) u0) ERR_INSUFFICIENT_POWERUPS)
+    (asserts! (not (get extra-used game-powerups)) ERR_POWERUP_ALREADY_USED)
+    (asserts! (is-eq (get attempts game) MAX_ATTEMPTS) ERR_MAX_ATTEMPTS_REACHED)
+    (map-set player-powerups player
+      (merge powerups {
+        extra-attempt: (- (get extra-attempt powerups) u1),
+        total-used: (+ (get total-used powerups) u1)
+      }))
+    (map-set game-powerups-used
+      { game-id: game-id }
+      (merge game-powerups {
+        extra-used: true
+      }))
+    (ok {
+      bonus-attempts: u1,
+      message: "One extra attempt granted"
+    })
+  )
+)
+
+(define-public (use-double-score-powerup (game-id uint))
+  (let (
+    (player tx-sender)
+    (game (unwrap! (map-get? games { game-id: game-id }) ERR_GAME_NOT_FOUND))
+    (powerups (unwrap! (map-get? player-powerups player) ERR_INSUFFICIENT_POWERUPS))
+    (game-powerups (default-to 
+      {reveal-used: false, eliminate-used: false, extra-used: false, double-used: false, revealed-positions: (list)}
+      (map-get? game-powerups-used { game-id: game-id })))
+  )
+    (asserts! (is-eq (get player game) player) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-finished game)) ERR_GAME_FINISHED)
+    (asserts! (> (get double-score powerups) u0) ERR_INSUFFICIENT_POWERUPS)
+    (asserts! (not (get double-used game-powerups)) ERR_POWERUP_ALREADY_USED)
+    (map-set player-powerups player
+      (merge powerups {
+        double-score: (- (get double-score powerups) u1),
+        total-used: (+ (get total-used powerups) u1)
+      }))
+    (map-set game-powerups-used
+      { game-id: game-id }
+      (merge game-powerups {
+        double-used: true
+      }))
+    (ok {
+      multiplier: u2,
+      message: "Score will be doubled on win"
+    })
+  )
+)
+
+(define-public (grant-powerups-for-achievement (player principal) (achievement (string-ascii 50)))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (if (is-eq achievement "First Win")
+      (unwrap! (earn-powerup "reveal-letter" u2) (err u1))
+      (if (is-eq achievement "Veteran Player")
+        (unwrap! (earn-powerup "eliminate-letters" u3) (err u1))
+        (if (is-eq achievement "Hot Streak")
+          (unwrap! (earn-powerup "extra-attempt" u2) (err u1))
+          (if (is-eq achievement "Word Master")
+            (unwrap! (earn-powerup "double-score" u5) (err u1))
+            true
+          )
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-player-powerups (player principal))
+  (map-get? player-powerups player)
+)
+
+(define-read-only (get-game-powerups-used (game-id uint))
+  (map-get? game-powerups-used { game-id: game-id })
+)
+
+(define-read-only (get-powerup-prices)
+  (ok (var-get powerup-prices))
+)
+
+(define-public (update-powerup-prices (reveal uint) (eliminate uint) (extra uint) (double uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set powerup-prices {
+      reveal-letter: reveal,
+      eliminate-letters: eliminate,
+      extra-attempt: extra,
+      double-score: double
+    })
+    (ok true)
   )
 )
