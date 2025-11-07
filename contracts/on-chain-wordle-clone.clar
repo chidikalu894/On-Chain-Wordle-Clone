@@ -19,9 +19,17 @@
 (define-constant ERR_INSUFFICIENT_POWERUPS (err u117))
 (define-constant ERR_POWERUP_ALREADY_USED (err u118))
 (define-constant ERR_INVALID_POWERUP_TYPE (err u119))
+(define-constant ERR_WORD_NOT_ALLOWED (err u120))
 
 (define-constant MAX_ATTEMPTS u6)
 (define-constant WORD_LENGTH u5)
+
+(define-data-var dictionary-count uint u0)
+
+(define-map valid-words
+  { word: (string-ascii 5) }
+  { allowed: bool }
+)
 
 (define-data-var game-counter uint u0)
 
@@ -57,7 +65,7 @@
 )
 
 (define-private (is-valid-word (word (string-ascii 5)))
-  (is-eq (len word) WORD_LENGTH)
+  (and (is-eq (len word) WORD_LENGTH) (is-some (map-get? valid-words { word: word })))
 )
 
 (define-private (char-at (word (string-ascii 5)) (index uint))
@@ -217,6 +225,46 @@
 
 (define-read-only (get-game-history (player principal))
   (get current-game-id (default-to { current-game-id: none } (map-get? player-games { player: player })))
+)
+
+(define-read-only (dictionary-is-allowed (word (string-ascii 5)))
+  (ok (is-some (map-get? valid-words { word: word })))
+)
+
+(define-read-only (get-dictionary-count)
+  (var-get dictionary-count)
+)
+
+(define-public (dictionary-allow-word (word (string-ascii 5)))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (len word) WORD_LENGTH) ERR_INVALID_WORD_LENGTH)
+    (let ((existing (map-get? valid-words { word: word })))
+      (if (is-none existing)
+        (var-set dictionary-count (+ (var-get dictionary-count) u1))
+        true
+      )
+    )
+    (map-set valid-words { word: word } { allowed: true })
+    (ok true)
+  )
+)
+
+(define-public (dictionary-revoke-word (word (string-ascii 5)))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (len word) WORD_LENGTH) ERR_INVALID_WORD_LENGTH)
+    (let ((existing (map-get? valid-words { word: word })))
+      (if (is-some existing)
+        (begin
+          (map-delete valid-words { word: word })
+          (var-set dictionary-count (- (var-get dictionary-count) u1))
+        )
+        true
+      )
+    )
+    (ok true)
+  )
 )
 
 
